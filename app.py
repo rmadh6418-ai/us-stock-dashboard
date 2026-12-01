@@ -717,6 +717,7 @@ HTML_TEMPLATE = """
         {{ render_metric('다우존스', data.indices['다우존스']) }}
         {{ render_metric('나스닥 100', data.indices['나스닥 100']) }}
         {{ render_metric('반도체', data.indices['필라델피아 반도체']) }}
+        {{ render_metric('나스닥 생명공학', data.indices['나스닥 생명공학']) }}
         {{ render_metric('니케이 225', data.indices['니케이 225']) }}
         {{ render_metric('대만 가권', data.indices['대만 가권']) }}
         {{ render_metric('코스피 야간(EWY)', data.indices['코스피 야간선물']) }}
