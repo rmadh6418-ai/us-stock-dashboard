@@ -31,7 +31,7 @@ jobs:
           if [ "${{ github.event.schedule }}" = "20,50 0-6 * * 1-5" ]; then
             python app.py --asia
           else
-            python app.py
+            python app.py --full
           fi
 
       - name: 2. 카카오톡 브리핑 전송 및 토큰 자동 갱신
