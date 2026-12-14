@@ -56,6 +56,8 @@ def fetch_yfinance_data(tickers):
         
         try:
             hist = yf.Ticker(ticker).history(period="1y")
+            if 'Close' in hist.columns:
+                hist = hist.dropna(subset=['Close'])
             
             if 'Close' in hist.columns and len(hist) >= 20:
                 hist['MA5'] = hist['Close'].rolling(window=5).mean()
