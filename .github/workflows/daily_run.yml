@@ -2,7 +2,8 @@ name: US Stock Dashboard Daily Run
 
 on:
   schedule:
-    - cron: '47 21 * * *' # 한국시간 매일 오전 6시 47분 실행
+    - cron: '47 21 * * *' # 한국시간 매일 오전 6시 47분 실행 (미국 증시 전체 + 카톡)
+    - cron: '20,50 0-6 * * 1-5' # 월~금 한국시간 09:20 ~ 15:50 30분마다 (니케이·대만만 갱신)
   workflow_dispatch:
 
 jobs:
@@ -27,9 +28,14 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          python app.py
+          if [ "${{ github.event.schedule }}" = "20,50 0-6 * * 1-5" ]; then
+            python app.py --asia
+          else
+            python app.py
+          fi
 
       - name: 2. 카카오톡 브리핑 전송 및 토큰 자동 갱신
+        if: github.event.schedule != '20,50 0-6 * * 1-5'
         env:
           KAKAO_REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
           REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
