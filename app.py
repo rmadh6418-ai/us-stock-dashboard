@@ -650,6 +650,10 @@ HTML_TEMPLATE = """
                 </div>
             </div>
             {% endif %}
+
+            {% if data_obj.get('updated_kst') %}
+            <div style="font-size: 0.78rem; color: #6b7280; margin-top: 8px;">🕒 {{ data_obj.updated_kst }} 반영</div>
+            {% endif %}
             
         {% else %}
             <div class="card-value" style="font-size: 1.5rem; color:#9ca3af;">조회 불가</div>
@@ -720,8 +724,10 @@ HTML_TEMPLATE = """
         {{ render_metric('나스닥 100', data.indices['나스닥 100']) }}
         {{ render_metric('반도체', data.indices['필라델피아 반도체']) }}
         {{ render_metric('나스닥 생명공학', data.indices['나스닥 생명공학']) }}
+        <!-- ASIA_START -->
         {{ render_metric('니케이 225', data.indices['니케이 225']) }}
         {{ render_metric('대만 가권', data.indices['대만 가권']) }}
+        <!-- ASIA_END -->
         {{ render_metric('코스피 야간(EWY)', data.indices['코스피 야간선물']) }}
     </div>
     
