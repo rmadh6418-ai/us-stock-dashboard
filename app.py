@@ -381,7 +381,6 @@ def get_dashboard_data():
         data['calendar'] = f_cale.result()
         
     data['ai_summary'] = get_ai_summary(data)
-    data['generated_ts'] = int(time.time())
     CACHE['data'], CACHE['time'] = data, time.time()
     return data
 
@@ -586,7 +585,7 @@ HTML_TEMPLATE = """
 {% macro render_metric(label, data_obj, is_int=False, suffix='') %}
     {% set has_ticker = data_obj is mapping and data_obj.get('ticker') %}
     {% if has_ticker %}<a href="https://kr.tradingview.com/chart/?symbol={{ data_obj.ticker }}" target="_blank" class="card-link">{% endif %}
-    <div class="card" {% if data_obj is mapping and data_obj.get('safe_id') %}id="card-{{ data_obj.safe_id }}"{% endif %}>
+    <div class="card">
         <div class="card-label">{{ label }} {% if data_obj is mapping and data_obj.get('near_52w_high') %}<span title="52주 신고가 근접">🔥</span>{% endif %}</div>
         {% if data_obj is mapping and data_obj.get('value') != "N/A" %}
             <div class="card-value">{% if is_int %}{{ "{:,}".format(data_obj.value|int) }}{% else %}{{ "{:,.2f}".format(data_obj.value) }}{% endif %}{{ suffix }}
@@ -908,95 +907,6 @@ HTML_TEMPLATE = """
             sendChatMessage(); 
         }
     });
-
-    const PAGE_GENERATED_TS = {{ data.generated_ts | default(0) }};
-
-    async function updateAsiaMarkets() {
-        try {
-            // 캐시 방지를 위해 현재 시간을 붙여 항상 최신 asia_data.json을 불러옴
-            const res = await fetch('./asia_data.json?t=' + Date.now(), { cache: 'no-store' });
-            if (!res.ok) return;
-            const asia = await res.json();
-
-            // asia_data.json이 HTML 생성 시점보다 최신일 때만 카드 교체
-            if (!asia.updated_ts || asia.updated_ts <= PAGE_GENERATED_TS) return;
-
-            const items = asia.items || {};
-            for (const [label, obj] of Object.entries(items)) {
-                if (!obj || obj.value === "N/A" || !obj.safe_id) continue;
-                const card = document.getElementById('card-' + obj.safe_id);
-                if (!card) continue;
-
-                const fmtNum = (n) => Number(n).toLocaleString('en-US', {
-                    minimumFractionDigits: 2,
-                    maximumFractionDigits: 2
-                });
-                const fireIcon = obj.near_52w_high ? '<span title="52주 신고가 근접">🔥</span>' : '';
-
-                let deltaHtml = `<div class="card-delta flat">- 0.00 (0.00%)</div>`;
-                let gradStart = '#d1d5db', gradEnd = '#6b7280';
-                if (obj.diff > 0) {
-                    deltaHtml = `<div class="card-delta up">▲ ${fmtNum(Math.abs(obj.diff))} (${fmtNum(Math.abs(obj.pct))}%)</div>`;
-                    gradStart = '#fca5a5'; gradEnd = '#dc2626';
-                } else if (obj.diff < 0) {
-                    deltaHtml = `<div class="card-delta down">▼ ${fmtNum(Math.abs(obj.diff))} (${fmtNum(Math.abs(obj.pct))}%)</div>`;
-                    gradStart = '#93c5fd'; gradEnd = '#2563eb';
-                }
-
-                let trendHtml = '';
-                if (obj.trend && obj.trend !== '알 수 없음') {
-                    const trendColor = obj.trend === '상승추세' ? '#dc2626' : (obj.trend === '하락추세' ? '#2563eb' : '#475569');
-                    trendHtml = `<div><span class="trend-badge" style="color: ${trendColor};">${obj.trend}</span></div>`;
-                }
-
-                let sparklineHtml = '';
-                if (obj.sparkline) {
-                    sparklineHtml = `
-                    <div style="margin-top: 25px; margin-bottom: 10px; width: 100%; height: 45px; position: relative;">
-                        <svg viewBox="0 0 100 100" preserveAspectRatio="none" style="width: 100%; height: 100%; overflow: visible;">
-                            <defs>
-                                <linearGradient id="grad_${obj.safe_id}" x1="0%" y1="0%" x2="100%" y2="0%">
-                                    <stop offset="0%" stop-color="${gradStart}" />
-                                    <stop offset="100%" stop-color="${gradEnd}" />
-                                </linearGradient>
-                            </defs>
-                            <polyline fill="none" stroke="url(#grad_${obj.safe_id})" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" points="${obj.sparkline}"></polyline>
-                        </svg>
-                        <div style="position: absolute; left: ${obj.min_x}%; top: ${obj.min_y}%; transform: translate(-50%, -50%); pointer-events: none; z-index: 5;">
-                            <div style="width: 6px; height: 6px; background: #2563eb; border-radius: 50%; box-shadow: 0 0 0 2px #ffffff; margin: 0 auto;"></div>
-                            <div style="position: absolute; top: 12px; left: 50%; transform: translateX(-50%); font-size: 0.75rem; color: #2563eb; font-weight: 800; white-space: nowrap; background: rgba(255, 255, 255, 0.85); padding: 2px 5px; border-radius: 4px; line-height: 1;">
-                                최저 ${fmtNum(obj.min_val)}
-                            </div>
-                        </div>
-                        <div style="position: absolute; left: ${obj.max_x}%; top: ${obj.max_y}%; transform: translate(-50%, -50%); pointer-events: none; z-index: 5;">
-                            <div style="width: 6px; height: 6px; background: #dc2626; border-radius: 50%; box-shadow: 0 0 0 2px #ffffff; margin: 0 auto;"></div>
-                            <div style="position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); font-size: 0.75rem; color: #dc2626; font-weight: 800; white-space: nowrap; background: rgba(255, 255, 255, 0.85); padding: 2px 5px; border-radius: 4px; line-height: 1;">
-                                최고 ${fmtNum(obj.max_val)}
-                            </div>
-                        </div>
-                    </div>`;
-                }
-
-                const timeBadge = asia.updated_kst
-                    ? `<div style="font-size: 0.78rem; color: #6b7280; margin-top: 8px;">🕒 ${asia.updated_kst} 반영</div>`
-                    : '';
-
-                card.innerHTML = `
-                    <div class="card-label">${label} ${fireIcon}</div>
-                    <div class="card-value">${fmtNum(obj.value)}</div>
-                    ${deltaHtml}
-                    ${trendHtml}
-                    ${sparklineHtml}
-                    ${timeBadge}
-                `;
-            }
-        } catch (e) {
-            console.log("아시아 증시 갱신 생략:", e);
-        }
-    }
-
-    window.addEventListener('DOMContentLoaded', updateAsiaMarkets);
-    
 </script>
 </body>
 </html>
