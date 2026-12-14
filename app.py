@@ -811,8 +811,8 @@ HTML_TEMPLATE = """
             let marketDataInfos = "";
             document.querySelectorAll('.card').forEach(card => {
                 const label = card.querySelector('.card-label')?.innerText.replace('🔥', '').trim();
-                const value = card.querySelector('.card-value')?.innerText.replace(/\n/g, ' ').trim();
-                const delta = card.querySelector('.card-delta')?.innerText.replace(/\n/g, ' ').trim() || "-";
+                const value = card.querySelector('.card-value')?.innerText.replace(/\\n/g, ' ').trim();
+                const delta = card.querySelector('.card-delta')?.innerText.replace(/\\n/g, ' ').trim() || "-";
                 const trend = card.querySelector('.trend-badge')?.innerText.trim() || "추세 데이터 없음";
                 
                 // 데이터가 존재하는 카드만 취합 (조회 불가는 제외)
