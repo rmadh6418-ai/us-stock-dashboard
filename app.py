@@ -45,28 +45,62 @@ app = Flask(__name__)
 # --- [ 데이터 수집 함수 ] ---
 INTRADAY_TICKERS = {'^N225', '^TWII'}
 
-def fetch_realtime_quote(ticker_obj):
-    """장중 일봉 반영이 느린 지수(^N225, ^TWII)용 최신 시세 조회 (5분봉 1순위, fast_info 2순위)"""
+def fetch_realtime_quote(ticker):
+    """
+    장중/마감 직후 정확한 현재가·전일종가·반영시각 조회 (^N225, ^TWII 등)
+    1순위: period='1d' 공식 메타데이터 (14:30 동시호가 마감가 + 공식 전일종가)
+    2순위: period='5d', interval='5m' 5분봉 날짜별 집계 (전일 일봉 누락 대비)
+    """
+    live_price = None
+    live_ts = None
+    official_prev_close = None
+
+    # 1순위: 1일 차트(period="1d") 메타데이터에서 공식 현재가와 전일종가 추출
     try:
-        intra = ticker_obj.history(period="5d", interval="5m")
-        if intra is not None and not intra.empty and 'Close' in intra.columns:
-            intra_close = intra['Close'].dropna()
-            if len(intra_close) > 0:
-                return float(intra_close.iloc[-1]), intra_close.index[-1], None
+        t_1d = yf.Ticker(ticker)
+        intra_1d = t_1d.history(period="1d", interval="5m")
+        meta = t_1d.history_metadata or {}
+
+        rmp = meta.get('regularMarketPrice')
+        rmt = meta.get('regularMarketTime')
+        if rmp is not None and pd.notna(rmp) and float(rmp) > 0:
+            live_price = float(rmp)
+        if rmt is not None and pd.notna(rmt):
+            live_ts = pd.Timestamp(int(rmt), unit='s', tz='UTC').tz_convert(ZoneInfo("Asia/Seoul"))
+
+        # range가 '1d'일 때만 chartPreviousClose를 공식 전일종가로 신뢰
+        prev_cand = meta.get('previousClose')
+        if (prev_cand is None or not pd.notna(prev_cand)) and meta.get('range') == '1d':
+            prev_cand = meta.get('chartPreviousClose')
+        if prev_cand is not None and pd.notna(prev_cand) and float(prev_cand) > 0:
+            official_prev_close = float(prev_cand)
+
+        if live_price is None and intra_1d is not None and not intra_1d.empty and 'Close' in intra_1d.columns:
+            c1 = intra_1d['Close'].dropna()
+            if len(c1) > 0:
+                live_price = float(c1.iloc[-1])
+                live_ts = c1.index[-1]
     except Exception:
         pass
 
-    try:
-        fi = ticker_obj.fast_info
-        last_price = fi.get('lastPrice') if hasattr(fi, 'get') else getattr(fi, 'last_price', None)
-        prev_close = fi.get('previousClose') if hasattr(fi, 'get') else getattr(fi, 'previous_close', None)
-        if last_price is not None and pd.notna(last_price) and float(last_price) > 0:
-            prev_val = float(prev_close) if (prev_close is not None and pd.notna(prev_close)) else None
-            return float(last_price), None, prev_val
-    except Exception:
-        pass
+    # 2순위 백업: 5일 5분봉에서 현재가 또는 직전 거래일 종가 보완
+    if live_price is None or official_prev_close is None:
+        try:
+            intra_5d = yf.Ticker(ticker).history(period="5d", interval="5m")
+            if intra_5d is not None and not intra_5d.empty and 'Close' in intra_5d.columns:
+                c5 = intra_5d['Close'].dropna()
+                if len(c5) > 0:
+                    if live_price is None:
+                        live_price = float(c5.iloc[-1])
+                        live_ts = c5.index[-1]
+                    if official_prev_close is None:
+                        daily_last = c5.groupby(c5.index.date).last()
+                        if len(daily_last) >= 2:
+                            official_prev_close = float(daily_last.iloc[-2])
+        except Exception:
+            pass
 
-    return None, None, None
+    return live_price, live_ts, official_prev_close
 
 
 def fetch_yfinance_data(tickers, use_intraday=False):
@@ -94,10 +128,11 @@ def fetch_yfinance_data(tickers, use_intraday=False):
 
                 close_vals = close_prices.reset_index(drop=True)
                 updated_kst = None
+                official_prev_close = None
 
-                # 니케이, 대만 지수는 장중 5분봉 실시간 가격 병합
+                # 니케이, 대만 지수는 공식 실시간 현재가 및 전일종가 병합
                 if ticker in INTRADAY_TICKERS or use_intraday:
-                    live_price, live_ts, prev_close_hint = fetch_realtime_quote(ticker_obj)
+                    live_price, live_ts, official_prev_close = fetch_realtime_quote(ticker)
                     if live_price is not None:
                         if live_ts is not None:
                             if live_ts.tzinfo is not None and hist_last_ts.tzinfo is not None:
@@ -107,10 +142,8 @@ def fetch_yfinance_data(tickers, use_intraday=False):
                             hist_date = hist_last_ts.date()
 
                             if live_date > hist_date:
-                                # 일봉에 오늘 행이 아직 없으면 오늘 시세를 맨 뒤에 추가
                                 close_vals.loc[len(close_vals)] = live_price
                             elif live_date == hist_date:
-                                # 일봉에 오늘 행이 이미 있으면 최신 5분봉 시세로 덮어쓰기
                                 close_vals.iloc[-1] = live_price
 
                             if getattr(live_ts, 'tzinfo', None) is not None:
@@ -118,8 +151,7 @@ def fetch_yfinance_data(tickers, use_intraday=False):
                             else:
                                 updated_kst = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%m/%d %H:%M")
                         else:
-                            # 5분봉 실패 시 fast_info 백업 사용
-                            if prev_close_hint and abs(float(close_vals.iloc[-1]) - prev_close_hint) < 1e-2:
+                            if official_prev_close and abs(float(close_vals.iloc[-1]) - official_prev_close) < 1e-2:
                                 close_vals.loc[len(close_vals)] = live_price
                             else:
                                 close_vals.iloc[-1] = live_price
@@ -130,9 +162,8 @@ def fetch_yfinance_data(tickers, use_intraday=False):
 
                 if len(close_vals) >= 2:
                     current = float(close_vals.iloc[-1])
-                    prev = float(close_vals.iloc[-2])
-                    ma5 = float(ma5_series.iloc[-1])
-                    ma20 = float(ma20_series.iloc[-1])
+                    # 일봉에 전일 데이터가 누락돼도 공식 전일종가를 최우선으로 사용
+                    prev = official_prev_close if official_prev_close is not None else float(close_vals.iloc[-2])
 
                     diff = current - prev
                     pct = (diff / prev) * 100 if prev != 0 else 0
