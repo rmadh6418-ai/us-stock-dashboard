@@ -75,7 +75,7 @@ def fetch_yfinance_data(tickers, use_intraday=False):
         '^GSPC': 'SPX', '^DJI': 'DJI', '^NDX': 'NDX', '^SOX': 'SOX', '^NBI': 'NBI',
         'DX-Y.NYB': 'DXY', '^TNX': 'US10Y', '^TYX': 'US30Y', '^VIX': 'VIX',
         'CL=F': 'USOIL', 'BZ=F': 'UKOIL', 'KRW=X': 'USDKRW', 'JPY=X': 'USDJPY',
-        '^N225': 'NI225', '^TWII': 'TAIEX'
+        '^N225': 'NI225', '^TWII': 'TWSE%3ATAIEX'
     }
     for name, ticker in tickers.items():
         tv_ticker = tv_mapping.get(ticker, ticker)
