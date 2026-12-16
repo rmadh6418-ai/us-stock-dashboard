@@ -2,9 +2,21 @@ name: US Stock Dashboard Daily Run
 
 on:
   schedule:
-    - cron: '47 21 * * *' # 한국시간 매일 오전 6시 47분 실행 (미국 증시 전체 + 카톡)
+    - cron: '47 21 * * *'       # 한국시간 매일 오전 6시 47분 실행 (미국 증시 전체 + 카톡)
     - cron: '20,50 0-6 * * 1-5' # 월~금 한국시간 09:20 ~ 15:50 30분마다 (니케이·대만만 갱신)
   workflow_dispatch:
+    inputs:
+      mode:
+        description: '실행 모드 선택 (asia: 니케이·대만만 / full: 전체+카톡)'
+        required: true
+        default: 'asia'
+        type: choice
+        options:
+          - asia
+          - full
+
+permissions:
+  contents: write
 
 jobs:
   run-dashboard:
@@ -22,20 +34,20 @@ jobs:
 
       - name: 필수 라이브러리 설치
         run: |
-          pip install flask yfinance pandas requests feedparser pandas_datareader cloudscraper google-generativeai
+          pip install flask yfinance pandas requests feedparser pandas_datareader cloudscraper google-generativeai beautifulsoup4
 
       - name: 1. 대시보드 HTML 생성 실행
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          if [ "${{ github.event.schedule }}" = "20,50 0-6 * * 1-5" ]; then
+          if [ "${{ github.event.schedule }}" = "20,50 0-6 * * 1-5" ] || [ "${{ github.event.inputs.mode }}" = "asia" ]; then
             python app.py --asia
           else
             python app.py --full
           fi
 
       - name: 2. 카카오톡 브리핑 전송 및 토큰 자동 갱신
-        if: github.event.schedule != '20,50 0-6 * * 1-5'
+        if: github.event.schedule != '20,50 0-6 * * 1-5' && github.event.inputs.mode != 'asia'
         env:
           KAKAO_REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
           REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
@@ -47,7 +59,14 @@ jobs:
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add index.html kakao_token.json
-          git commit -m "Auto-update US stock dashboard and Kakao token" || echo "No changes to commit"
-          git pull --rebase origin main
-          git push
+          git add index.html
+          if [ -f kakao_token.json ]; then
+            git add kakao_token.json
+          fi
+          if ! git diff --staged --quiet; then
+            git commit -m "Auto-update US stock dashboard and Kakao token"
+            git pull --rebase origin main
+            git push
+          else
+            echo "변경된 파일이 없어 커밋을 건너뜁니다."
+          fi
