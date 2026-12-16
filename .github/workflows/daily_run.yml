@@ -7,13 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: '실행 모드 선택 (asia: 니케이·대만만 / full: 전체+카톡)'
+        description: '실행 모드 선택 (full: 전체+카톡 / asia: 니케이·대만만)'
         required: true
         default: 'full'
         type: choice
         options:
-          - asia
           - full
+          - asia
 
 permissions:
   contents: write
@@ -30,7 +30,7 @@ jobs:
       - name: 파이썬 설치
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: '3.11'
 
       - name: 필수 라이브러리 설치
         run: |
@@ -51,20 +51,34 @@ jobs:
         env:
           KAKAO_REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
           REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
+          KAKAO_TOKEN_JSON: ${{ secrets.KAKAO_TOKEN_JSON }}
+          GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
+          if [ -z "$KAKAO_TOKEN_JSON" ]; then
+            echo "❌ KAKAO_TOKEN_JSON 시크릿이 등록되지 않았습니다."
+            exit 1
+          fi
+          if [ -z "$GH_TOKEN" ]; then
+            echo "❌ GH_PAT 시크릿이 등록되지 않았습니다."
+            exit 1
+          fi
+          printf '%s' "$KAKAO_TOKEN_JSON" > kakao_token.json
           python kakao_bot.py
+          if [ -s kakao_token.json ]; then
+            gh secret set KAKAO_TOKEN_JSON --repo "${{ github.repository }}" < kakao_token.json
+            echo "✅ 갱신된 카카오 토큰을 GitHub Secrets에 안전하게 저장했습니다."
+          fi
+          rm -f kakao_token.json
 
-      - name: 3. 대시보드 및 카카오 토큰 한 번에 깃허브 반영
+      - name: 3. 대시보드 깃허브 반영
         if: always()
         run: |
+          rm -f kakao_token.json
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git add index.html
-          if [ -f kakao_token.json ]; then
-            git add kakao_token.json
-          fi
           if ! git diff --staged --quiet; then
-            git commit -m "Auto-update US stock dashboard and Kakao token"
+            git commit -m "Auto-update US stock dashboard"
             git pull --rebase origin main
             git push
           else
