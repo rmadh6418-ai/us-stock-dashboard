@@ -16,6 +16,7 @@ import os
 import xml.etree.ElementTree as ET
 import re
 import concurrent.futures
+import sys
 
 # 뉴스 본문 스크래핑을 위한 라이브러리
 try:
@@ -42,7 +43,33 @@ scraper = cloudscraper.create_scraper(
 app = Flask(__name__)
 
 # --- [ 데이터 수집 함수 ] ---
-def fetch_yfinance_data(tickers):
+INTRADAY_TICKERS = {'^N225', '^TWII'}
+
+def fetch_realtime_quote(ticker_obj):
+    """장중 일봉 반영이 느린 지수(^N225, ^TWII)용 최신 시세 조회 (5분봉 1순위, fast_info 2순위)"""
+    try:
+        intra = ticker_obj.history(period="5d", interval="5m")
+        if intra is not None and not intra.empty and 'Close' in intra.columns:
+            intra_close = intra['Close'].dropna()
+            if len(intra_close) > 0:
+                return float(intra_close.iloc[-1]), intra_close.index[-1], None
+    except Exception:
+        pass
+
+    try:
+        fi = ticker_obj.fast_info
+        last_price = fi.get('lastPrice') if hasattr(fi, 'get') else getattr(fi, 'last_price', None)
+        prev_close = fi.get('previousClose') if hasattr(fi, 'get') else getattr(fi, 'previous_close', None)
+        if last_price is not None and pd.notna(last_price) and float(last_price) > 0:
+            prev_val = float(prev_close) if (prev_close is not None and pd.notna(prev_close)) else None
+            return float(last_price), None, prev_val
+    except Exception:
+        pass
+
+    return None, None, None
+
+
+def fetch_yfinance_data(tickers, use_intraday=False):
     data = {}
     tv_mapping = {
         '^GSPC': 'SPX', '^DJI': 'DJI', '^NDX': 'NDX', '^SOX': 'SOX', '^NBI': 'NBI',
@@ -52,40 +79,74 @@ def fetch_yfinance_data(tickers):
     }
     for name, ticker in tickers.items():
         tv_ticker = tv_mapping.get(ticker, ticker)
-        safe_id = re.sub(r'[^a-zA-Z0-9]', '', tv_ticker) # SVG 그라데이션 ID용 안전한 문자열 생성
-        
+        safe_id = re.sub(r'[^a-zA-Z0-9]', '', tv_ticker)
+
         try:
-            hist = yf.Ticker(ticker).history(period="1y")
+            ticker_obj = yf.Ticker(ticker)
+            hist = ticker_obj.history(period="1y", interval="1d")
             if 'Close' in hist.columns:
                 hist = hist.dropna(subset=['Close'])
-            
+
             if 'Close' in hist.columns and len(hist) >= 20:
-                hist['MA5'] = hist['Close'].rolling(window=5).mean()
-                hist['MA20'] = hist['Close'].rolling(window=20).mean()
-                
                 close_prices = hist['Close'].dropna()
                 high_prices = hist['High'].dropna()
-                
-                if len(close_prices) >= 2:
-                    current = float(close_prices.iloc[-1])
-                    prev = float(close_prices.iloc[-2])
-                    ma5 = float(hist['MA5'].iloc[-1])
-                    ma20 = float(hist['MA20'].iloc[-1])
-                    
+                hist_last_ts = close_prices.index[-1]
+
+                close_vals = close_prices.reset_index(drop=True)
+                updated_kst = None
+
+                # 니케이, 대만 지수는 장중 5분봉 실시간 가격 병합
+                if ticker in INTRADAY_TICKERS or use_intraday:
+                    live_price, live_ts, prev_close_hint = fetch_realtime_quote(ticker_obj)
+                    if live_price is not None:
+                        if live_ts is not None:
+                            if live_ts.tzinfo is not None and hist_last_ts.tzinfo is not None:
+                                live_date = live_ts.tz_convert(hist_last_ts.tzinfo).date()
+                            else:
+                                live_date = live_ts.date()
+                            hist_date = hist_last_ts.date()
+
+                            if live_date > hist_date:
+                                # 일봉에 오늘 행이 아직 없으면 오늘 시세를 맨 뒤에 추가
+                                close_vals.loc[len(close_vals)] = live_price
+                            elif live_date == hist_date:
+                                # 일봉에 오늘 행이 이미 있으면 최신 5분봉 시세로 덮어쓰기
+                                close_vals.iloc[-1] = live_price
+
+                            if getattr(live_ts, 'tzinfo', None) is not None:
+                                updated_kst = live_ts.tz_convert(ZoneInfo("Asia/Seoul")).strftime("%m/%d %H:%M")
+                            else:
+                                updated_kst = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%m/%d %H:%M")
+                        else:
+                            # 5분봉 실패 시 fast_info 백업 사용
+                            if prev_close_hint and abs(float(close_vals.iloc[-1]) - prev_close_hint) < 1e-2:
+                                close_vals.loc[len(close_vals)] = live_price
+                            else:
+                                close_vals.iloc[-1] = live_price
+                            updated_kst = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%m/%d %H:%M")
+
+                ma5_series = close_vals.rolling(window=5).mean()
+                ma20_series = close_vals.rolling(window=20).mean()
+
+                if len(close_vals) >= 2:
+                    current = float(close_vals.iloc[-1])
+                    prev = float(close_vals.iloc[-2])
+                    ma5 = float(ma5_series.iloc[-1])
+                    ma20 = float(ma20_series.iloc[-1])
+
                     diff = current - prev
                     pct = (diff / prev) * 100 if prev != 0 else 0
-                    fifty_two_week_high = float(high_prices.max())
+                    fifty_two_week_high = max(float(high_prices.max()), current)
                     near_52w_high = current >= (fifty_two_week_high * 0.97)
-                    
+
                     if current >= ma5 and ma5 >= ma20:
                         trend = "상승추세"
                     elif current < ma5 and ma5 < ma20:
                         trend = "하락추세"
                     else:
                         trend = "횡보/혼조"
-                        
-                    # 1년(전체 거래일) 미니 차트 좌표 변환
-                    period_data = close_prices
+
+                    period_data = close_vals
                     min_val = period_data.min()
                     max_val = period_data.max()
                     val_range = max_val - min_val if max_val != min_val else 1
@@ -93,31 +154,31 @@ def fetch_yfinance_data(tickers):
                     n = len(period_data)
                     for i, val in enumerate(period_data):
                         x = (i / (n - 1)) * 100
-                        y = 95 - ((val - min_val) / val_range) * 90 
+                        y = 95 - ((val - min_val) / val_range) * 90
                         pts.append(f"{x},{y:.2f}")
                     sparkline_points = " ".join(pts)
-                    
-                    # 최고점/최저점 위치(Index) 찾기
-                    min_idx = period_data.argmin()
-                    max_idx = period_data.argmax()
-                    
-                    # 마커 좌표 계산 (퍼센트 단위)
+
+                    min_idx = int(period_data.argmin())
+                    max_idx = int(period_data.argmax())
+
                     min_x = (min_idx / (n - 1)) * 100
                     min_y = 95 - ((period_data.iloc[min_idx] - min_val) / val_range) * 90
-                    
+
                     max_x = (max_idx / (n - 1)) * 100
                     max_y = 95 - ((period_data.iloc[max_idx] - min_val) / val_range) * 90
-                        
+
                     data[name] = {
-                        'value': current, 'diff': diff, 'pct': pct, 
-                        'near_52w_high': near_52w_high, 'ticker': tv_ticker, 
+                        'value': current, 'diff': diff, 'pct': pct,
+                        'near_52w_high': near_52w_high, 'ticker': tv_ticker,
                         'trend': trend, 'sparkline': sparkline_points, 'safe_id': safe_id,
                         'min_x': min_x, 'min_y': min_y, 'max_x': max_x, 'max_y': max_y,
-                        'min_val': float(min_val), 'max_val': float(max_val)
+                        'min_val': float(min_val), 'max_val': float(max_val),
+                        'updated_kst': updated_kst
                     }
                     continue
             data[name] = {'value': "N/A", 'diff': 0, 'pct': 0, 'near_52w_high': False, 'ticker': tv_ticker, 'trend': "알 수 없음", 'safe_id': safe_id}
-        except:
+        except Exception as e:
+            print(f"[{name}({ticker})] 데이터 수집 오류:", e)
             data[name] = {'value': "N/A", 'diff': 0, 'pct': 0, 'near_52w_high': False, 'ticker': tv_ticker, 'trend': "알 수 없음", 'safe_id': safe_id}
     return data
 
@@ -665,7 +726,7 @@ HTML_TEMPLATE = """
 <div class="container">
     <div class="header-wrapper">
         <div class="header-title">📊 실시간 미국 증시 대시보드</div>
-        <button class="refresh-btn" onclick="location.reload();">🔄 새로고침</button>
+        <button class="refresh-btn" onclick="location.href = location.pathname + '?t=' + Date.now();">🔄 새로고침</button>
     </div>
 
     <!-- 실시간 주가 티커 위젯 -->
@@ -927,5 +988,65 @@ def generate_html():
         with open("index.html", "w", encoding="utf-8") as f:
             f.write(rendered)
 
+
+def update_asia_only(html_path="index.html"):
+    if not os.path.exists(html_path):
+        print("index.html 파일이 없어 전체 생성을 실행합니다.")
+        generate_html()
+        return
+
+    with open(html_path, "r", encoding="utf-8") as f:
+        html = f.read()
+
+    if "<!-- ASIA_START -->" not in html or "<!-- ASIA_END -->" not in html:
+        print("ASIA 마커를 찾지 못해 전체 생성을 실행합니다.")
+        generate_html()
+        return
+
+    macro_match = re.search(
+        r"(\{% macro render_metric.*?\{% endmacro %\})",
+        HTML_TEMPLATE,
+        flags=re.DOTALL
+    )
+    if not macro_match:
+        print("render_metric 매크로를 찾지 못해 전체 생성을 실행합니다.")
+        generate_html()
+        return
+
+    asia_data = fetch_yfinance_data(
+        {'니케이 225': '^N225', '대만 가권': '^TWII'},
+        use_intraday=True
+    )
+
+    asia_template = macro_match.group(1) + """
+        <!-- ASIA_START -->
+        {{ render_metric('니케이 225', asia_data['니케이 225']) }}
+        {{ render_metric('대만 가권', asia_data['대만 가권']) }}
+        <!-- ASIA_END -->"""
+
+    with app.app_context():
+        new_block = render_template_string(asia_template, asia_data=asia_data).strip()
+
+    updated_html = re.sub(
+        r"<!-- ASIA_START -->.*?<!-- ASIA_END -->",
+        lambda _: new_block,
+        html,
+        count=1,
+        flags=re.DOTALL
+    )
+
+    with open(html_path, "w", encoding="utf-8") as f:
+        f.write(updated_html)
+
+    print(
+        f"[아시아 지수 업데이트 완료] "
+        f"니케이 225: {asia_data['니케이 225'].get('value')} ({asia_data['니케이 225'].get('updated_kst')}) | "
+        f"대만 가권: {asia_data['대만 가권'].get('value')} ({asia_data['대만 가권'].get('updated_kst')})"
+    )
+
+
 if __name__ == "__main__":
-    generate_html()
+    if "--asia" in sys.argv:
+        update_asia_only()
+    else:
+        generate_html()
