@@ -363,19 +363,60 @@ def get_gold_don_price():
         return {'value': "N/A", 'diff': 0, 'pct': 0, 'ticker': 'XAUUSD'}
 
 
-def get_copper_krw_price():
+def get_copper_krw_price(use_intraday=True):
     try:
-        hg = yf.Ticker("HG=F").history(period="5d")['Close'].dropna()
-        krw = yf.Ticker("KRW=X").history(period="5d")['Close'].dropna()
-        if len(hg) >= 2 and len(krw) >= 2:
-            usd_current = float(hg.iloc[-1])
-            current = usd_current * float(krw.iloc[-1])
-            prev = float(hg.iloc[-2]) * float(krw.iloc[-2])
+        usd_current = None
+        usd_prev = None
+        krw_current = None
+        krw_prev = None
+        updated_kst = None
+
+        if use_intraday:
+            hg_live, _, hg_kst, hg_prev = fetch_realtime_quote("HG=F", "America/New_York")
+            krw_live, _, krw_kst, krw_prev_q = fetch_realtime_quote("KRW=X", "Asia/Seoul")
+            if hg_live is not None:
+                usd_current = hg_live
+                updated_kst = hg_kst
+            if hg_prev is not None:
+                usd_prev = hg_prev
+            if krw_live is not None:
+                krw_current = krw_live
+                if updated_kst is None:
+                    updated_kst = krw_kst
+            if krw_prev_q is not None:
+                krw_prev = krw_prev_q
+
+        if usd_current is None or usd_prev is None:
+            hg = yf.Ticker("HG=F").history(period="5d")['Close'].dropna()
+            if len(hg) >= 2:
+                if usd_current is None:
+                    usd_current = float(hg.iloc[-1])
+                if usd_prev is None:
+                    usd_prev = float(hg.iloc[-2])
+
+        if krw_current is None or krw_prev is None:
+            krw = yf.Ticker("KRW=X").history(period="5d")['Close'].dropna()
+            if len(krw) >= 2:
+                if krw_current is None:
+                    krw_current = float(krw.iloc[-1])
+                if krw_prev is None:
+                    krw_prev = float(krw.iloc[-2])
+
+        if usd_current is not None and usd_prev is not None and krw_current is not None and krw_prev is not None:
+            current = usd_current * krw_current
+            prev = usd_prev * krw_prev
             diff = current - prev
             pct = (diff / prev) * 100 if prev != 0 else 0
-            return {'value': int(current), 'diff': int(diff), 'pct': pct, 'ticker': 'HG1!', 'usd_value': usd_current, 'unit': 'lb'}
+            if use_intraday and updated_kst is None:
+                updated_kst = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%m/%d %H:%M")
+            return {
+                'value': int(current), 'diff': int(diff), 'pct': pct,
+                'ticker': 'HG1!', 'usd_value': usd_current, 'unit': 'lb',
+                'updated_kst': updated_kst
+            }
         return {'value': "N/A", 'diff': 0, 'pct': 0, 'ticker': 'HG1!'}
-    except:
+    except Exception as e:
+        print(f"[구리 조회 오류] {e}")
         return {'value': "N/A", 'diff': 0, 'pct': 0, 'ticker': 'HG1!'}
 
 
@@ -939,7 +980,9 @@ HTML_TEMPLATE = """
         {{ render_metric('브렌트유', data.commodities['브렌트유'], False, '$') }}
         {{ render_metric('금(1돈)', data.gold, True, '원') }}
         {{ render_metric('은(1돈)', data.silver, True, '원') }}
+        <!-- COPPER_START -->
         {{ render_metric('구리(파운드)', data.copper, True, '원') }}
+        <!-- COPPER_END -->
     </div>
 
     <div class="section-title">💻 5. 빅테크 & 소프트웨어</div>
@@ -1138,36 +1181,72 @@ def update_asia_only(html_path="index.html"):
         {'니케이 225': '^N225', '대만 가권': '^TWII'},
         use_intraday=True
     )
+    copper_data = get_copper_krw_price(use_intraday=True)
 
-    # 두 지수 모두 조회 실패 시 기존 index.html을 '조회 불가'로 덮어쓰지 않음
-    if asia_data['니케이 225'].get('value') == "N/A" and asia_data['대만 가권'].get('value') == "N/A":
-        print("[경고] 아시아 지수 조회에 실패하여 기존 index.html을 유지합니다.")
+    asia_ok = not (
+        asia_data['니케이 225'].get('value') == "N/A"
+        and asia_data['대만 가권'].get('value') == "N/A"
+    )
+    copper_ok = copper_data.get('value') != "N/A"
+
+    if not asia_ok and not copper_ok:
+        print("[경고] 아시아 지수 및 구리 조회에 실패하여 기존 index.html을 유지합니다.")
         return
 
-    asia_template = macro_match.group(1) + """
+    updated_html = html
+
+    if asia_ok:
+        asia_template = macro_match.group(1) + """
         <!-- ASIA_START -->
         {{ render_metric('니케이 225', asia_data['니케이 225']) }}
         {{ render_metric('대만 가권', asia_data['대만 가권']) }}
         <!-- ASIA_END -->"""
 
-    with app.app_context():
-        new_block = render_template_string(asia_template, asia_data=asia_data).strip()
+        with app.app_context():
+            new_asia_block = render_template_string(asia_template, asia_data=asia_data).strip()
 
-    updated_html = re.sub(
-        r"<!-- ASIA_START -->.*?<!-- ASIA_END -->",
-        lambda _: new_block,
-        html,
-        count=1,
-        flags=re.DOTALL
-    )
+        updated_html = re.sub(
+            r"<!-- ASIA_START -->.*?<!-- ASIA_END -->",
+            lambda _: new_asia_block,
+            updated_html,
+            count=1,
+            flags=re.DOTALL
+        )
+
+    if copper_ok:
+        copper_template = macro_match.group(1) + """
+        <!-- COPPER_START -->
+        {{ render_metric('구리(파운드)', copper_data, True, '원') }}
+        <!-- COPPER_END -->"""
+
+        with app.app_context():
+            new_copper_block = render_template_string(copper_template, copper_data=copper_data).strip()
+
+        if "<!-- COPPER_START -->" in updated_html and "<!-- COPPER_END -->" in updated_html:
+            updated_html = re.sub(
+                r"<!-- COPPER_START -->.*?<!-- COPPER_END -->",
+                lambda _: new_copper_block,
+                updated_html,
+                count=1,
+                flags=re.DOTALL
+            )
+        else:
+            updated_html = re.sub(
+                r'<a href="https://kr\.tradingview\.com/chart/\?symbol=HG1!"[^>]*>.*?</a>',
+                lambda _: new_copper_block,
+                updated_html,
+                count=1,
+                flags=re.DOTALL
+            )
 
     with open(html_path, "w", encoding="utf-8") as f:
         f.write(updated_html)
 
     print(
-        f"[아시아 지수 업데이트 완료] "
+        f"[실시간 업데이트 완료] "
         f"니케이 225: {asia_data['니케이 225'].get('value')} ({asia_data['니케이 225'].get('diff'):+.2f}, {asia_data['니케이 225'].get('updated_kst')}) | "
-        f"대만 가권: {asia_data['대만 가권'].get('value')} ({asia_data['대만 가권'].get('diff'):+.2f}, {asia_data['대만 가권'].get('updated_kst')})"
+        f"대만 가권: {asia_data['대만 가권'].get('value')} ({asia_data['대만 가권'].get('diff'):+.2f}, {asia_data['대만 가권'].get('updated_kst')}) | "
+        f"구리(파운드): {copper_data.get('value')}원 (${float(copper_data.get('usd_value') or 0):.2f}/lb, {int(copper_data.get('diff', 0)):+d}원, {copper_data.get('updated_kst')})"
     )
 
 
