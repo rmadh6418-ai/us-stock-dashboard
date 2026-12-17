@@ -9,7 +9,7 @@ on:
       mode:
         description: '실행 모드 선택 (full: 전체+카톡 / asia: 니케이·대만만)'
         required: true
-        default: 'full'
+        default: 'asia'
         type: choice
         options:
           - full
