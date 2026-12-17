@@ -1,0 +1,50 @@
+name: 2. Asia Indices Update (니케이·대만)
+
+on:
+  schedule:
+    - cron: '20,50 0-6 * * 1-5' # 월~금 한국시간 09:20 ~ 15:50 30분마다 실행
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: us-stock-dashboard-html
+  cancel-in-progress: false
+
+jobs:
+  update-asia:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 깃허브 코드 가져오기
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 파이썬 설치
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 필수 라이브러리 설치
+        run: |
+          pip install flask yfinance "pandas<3.0" requests feedparser pandas_datareader cloudscraper google-generativeai beautifulsoup4
+
+      - name: 1. 니케이·대만 지수만 업데이트
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python app.py --asia
+
+      - name: 2. 대시보드 깃허브 반영
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add index.html
+          if ! git diff --staged --quiet; then
+            git commit -m "Auto-update Asia indices"
+            git pull --rebase --autostash origin main
+            git push
+          else
+            echo "변경된 파일이 없어 커밋을 건너뜁니다."
+          fi
