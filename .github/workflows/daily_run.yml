@@ -1,22 +1,16 @@
-name: US Stock Dashboard Daily Run
+name: 1. US Stock Daily Run (전체+카톡)
 
 on:
   schedule:
-    - cron: '47 21 * * *'       # 한국시간 매일 오전 6시 47분 실행 (미국 증시 전체 + 카톡)
-    - cron: '20,50 0-6 * * 1-5' # 월~금 한국시간 09:20 ~ 15:50 30분마다 (니케이·대만만 갱신)
+    - cron: '47 21 * * *' # 한국시간 매일 오전 06:47 실행
   workflow_dispatch:
-    inputs:
-      mode:
-        description: '실행 모드 선택 (full: 전체+카톡 / asia: 니케이·대만만)'
-        required: true
-        default: 'asia'
-        type: choice
-        options:
-          - full
-          - asia
 
 permissions:
   contents: write
+
+concurrency:
+  group: us-stock-dashboard-html
+  cancel-in-progress: false
 
 jobs:
   run-dashboard:
@@ -34,20 +28,15 @@ jobs:
 
       - name: 필수 라이브러리 설치
         run: |
-          pip install flask yfinance pandas requests feedparser pandas_datareader cloudscraper google-generativeai beautifulsoup4
+          pip install flask yfinance "pandas<3.0" requests feedparser pandas_datareader cloudscraper google-generativeai beautifulsoup4
 
-      - name: 1. 대시보드 HTML 생성 실행
+      - name: 1. 대시보드 HTML 전체 생성
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          if [ "${{ github.event.schedule }}" = "20,50 0-6 * * 1-5" ] || [ "${{ github.event.inputs.mode }}" = "asia" ]; then
-            python app.py --asia
-          else
-            python app.py --full
-          fi
+          python app.py --full
 
-      - name: 2. 카카오톡 브리핑 전송 및 토큰 자동 갱신
-        if: github.event.schedule != '20,50 0-6 * * 1-5' && github.event.inputs.mode != 'asia'
+      - name: 2. 카카오톡 브리핑 전송 및 토큰 안전 갱신
         env:
           KAKAO_REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
           REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
@@ -55,18 +44,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
           if [ -z "$KAKAO_TOKEN_JSON" ]; then
-            echo "❌ KAKAO_TOKEN_JSON 시크릿이 등록되지 않았습니다."
+            echo "❌ KAKAO_TOKEN_JSON 시크릿이 없습니다."
             exit 1
           fi
           if [ -z "$GH_TOKEN" ]; then
-            echo "❌ GH_PAT 시크릿이 등록되지 않았습니다."
+            echo "❌ GH_PAT 시크릿이 없습니다."
             exit 1
           fi
           printf '%s' "$KAKAO_TOKEN_JSON" > kakao_token.json
           python kakao_bot.py
           if [ -s kakao_token.json ]; then
             gh secret set KAKAO_TOKEN_JSON --repo "${{ github.repository }}" < kakao_token.json
-            echo "✅ 갱신된 카카오 토큰을 GitHub Secrets에 안전하게 저장했습니다."
+            echo "✅ 갱신된 카카오 토큰을 GitHub Secrets에 저장했습니다."
           fi
           rm -f kakao_token.json
 
@@ -79,7 +68,7 @@ jobs:
           git add index.html
           if ! git diff --staged --quiet; then
             git commit -m "Auto-update US stock dashboard"
-            git pull --rebase origin main
+            git pull --rebase --autostash origin main
             git push
           else
             echo "변경된 파일이 없어 커밋을 건너뜁니다."
