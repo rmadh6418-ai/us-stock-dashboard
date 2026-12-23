@@ -1,8 +1,6 @@
 name: 1. US Stock Daily Run (전체+카톡)
 
 on:
-  schedule:
-    - cron: '47 21 * * *' # 한국시간 매일 오전 06:47 실행
   workflow_dispatch:
 
 permissions:
