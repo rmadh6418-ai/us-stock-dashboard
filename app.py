@@ -44,7 +44,8 @@ scraper = cloudscraper.create_scraper(
 app = Flask(__name__)
 
 # --- [ 데이터 수집 함수 ] ---
-INTRADAY_TICKERS = {'^N225', '^TWII'}
+# EWY(코스피 야간)도 실시간 메타/분봉 조회 대상에 포함
+INTRADAY_TICKERS = {'^N225', '^TWII', 'EWY'}
 
 
 def _safe_zoneinfo(tz_name):
@@ -61,7 +62,9 @@ def _fetch_yahoo_chart_json(ticker, range_str="1y", interval_str="1d"):
     encoded = quote(ticker, safe='')
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "application/json"
+        "Accept": "application/json",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache"
     }
     for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
         url = f"https://{host}/v8/finance/chart/{encoded}?range={range_str}&interval={interval_str}"
@@ -80,7 +83,7 @@ def _fetch_yahoo_chart_json(ticker, range_str="1y", interval_str="1d"):
 def _get_1y_history_lists(ticker):
     """
     1년 일봉 종가/고가 리스트, 마지막 거래일(date), 거래소 타임존 반환.
-    1순위: Yahoo v8 Chart API 직접 호출
+    1순위: Yahoo v8 Chart API 직접 호출 (meta.regularMarketPrice로 일봉 지연 자동 보정)
     2순위: yfinance 백업
     """
     # 1순위: Yahoo v8 Chart API
@@ -88,6 +91,7 @@ def _get_1y_history_lists(ticker):
     if res:
         meta = res.get("meta") or {}
         tz_name = meta.get("exchangeTimezoneName") or "Asia/Seoul"
+        tz_obj = _safe_zoneinfo(tz_name)
         timestamps = res.get("timestamp") or []
         quote_list = (res.get("indicators") or {}).get("quote") or []
         if quote_list:
@@ -109,14 +113,29 @@ def _get_1y_history_lists(ticker):
 
             if len(close_vals) >= 20:
                 last_hist_date = (
-                    datetime.fromtimestamp(last_ts, tz=_safe_zoneinfo(tz_name)).date()
+                    datetime.fromtimestamp(last_ts, tz=tz_obj).date()
                     if last_ts is not None else None
                 )
+
+                # ETF(EWY 등)의 1d 일봉 배열 반영이 지연될 때 meta.regularMarketPrice로 자동 보정
+                rmp = meta.get("regularMarketPrice")
+                rmt = meta.get("regularMarketTime")
+                if rmp is not None and pd.notna(rmp) and float(rmp) > 0 and rmt is not None and pd.notna(rmt):
+                    rmp_val = float(rmp)
+                    rmt_date = datetime.fromtimestamp(int(rmt), tz=tz_obj).date()
+                    if last_hist_date is None or rmt_date > last_hist_date:
+                        close_vals.append(rmp_val)
+                        high_vals.append(rmp_val)
+                        last_hist_date = rmt_date
+                    elif rmt_date == last_hist_date:
+                        close_vals[-1] = rmp_val
+                        high_vals[-1] = max(high_vals[-1], rmp_val)
+
                 return close_vals, high_vals, last_hist_date, tz_name
 
-    # 2순위: yfinance 백업
+    # 2순위: yfinance 백업 (Yahoo v8과 동일하게 미조정 실제 체결가 사용)
     try:
-        hist = yf.Ticker(ticker).history(period="1y", interval="1d")
+        hist = yf.Ticker(ticker).history(period="1y", interval="1d", auto_adjust=False)
         if hist is not None and not hist.empty and 'Close' in hist.columns:
             hist = hist.dropna(subset=['Close'])
             if len(hist) >= 20:
@@ -139,28 +158,30 @@ def _get_1y_history_lists(ticker):
 def fetch_realtime_quote(ticker, tz_name="Asia/Seoul"):
     """
     장중/마감 직후 정확한 현재가·거래일·반영시각(KST)·공식 전일종가 조회.
-    1순위: Yahoo v8 Chart API (range=1d, interval=5m) 메타데이터
+    1순위: Yahoo v8 Chart API (range=1d, interval=5m) 메타데이터 + 5분봉 최신값 교차검증
     2순위: yfinance 5일 5분봉 백업
     """
     live_price = None
     live_date = None
     updated_kst = None
     official_prev_close = None
+    live_ts_epoch = None
 
     # 1순위: Yahoo v8 Chart API (range=1d)
     res = _fetch_yahoo_chart_json(ticker, range_str="1d", interval_str="5m")
     if res:
         meta = res.get("meta") or {}
         tz_str = meta.get("exchangeTimezoneName") or tz_name
+        tz_obj = _safe_zoneinfo(tz_str)
 
         rmp = meta.get("regularMarketPrice")
         rmt = meta.get("regularMarketTime")
         if rmp is not None and pd.notna(rmp) and float(rmp) > 0:
             live_price = float(rmp)
         if rmt is not None and pd.notna(rmt):
-            rmt_int = int(rmt)
-            live_date = datetime.fromtimestamp(rmt_int, tz=_safe_zoneinfo(tz_str)).date()
-            updated_kst = datetime.fromtimestamp(rmt_int, tz=ZoneInfo("Asia/Seoul")).strftime("%m/%d %H:%M")
+            live_ts_epoch = int(rmt)
+            live_date = datetime.fromtimestamp(live_ts_epoch, tz=tz_obj).date()
+            updated_kst = datetime.fromtimestamp(live_ts_epoch, tz=ZoneInfo("Asia/Seoul")).strftime("%m/%d %H:%M")
 
         # range=1d 요청에서 chartPreviousClose는 직전 거래일 공식 종가
         prev_cand = meta.get("previousClose")
@@ -169,36 +190,39 @@ def fetch_realtime_quote(ticker, tz_name="Asia/Seoul"):
         if prev_cand is not None and pd.notna(prev_cand) and float(prev_cand) > 0:
             official_prev_close = float(prev_cand)
 
-        # 메타에 현재가가 없으면 5분봉 배열의 마지막 유효값 사용
-        if live_price is None:
-            timestamps = res.get("timestamp") or []
-            quote_list = (res.get("indicators") or {}).get("quote") or []
-            if quote_list:
-                closes = quote_list[0].get("close") or []
-                for i in range(len(closes) - 1, -1, -1):
-                    c = closes[i]
-                    if c is not None and pd.notna(c):
+        # 5분봉 배열의 마지막 유효값이 메타보다 최신이거나 메타가 비어 있으면 보정
+        timestamps = res.get("timestamp") or []
+        quote_list = (res.get("indicators") or {}).get("quote") or []
+        if quote_list:
+            closes = quote_list[0].get("close") or []
+            for i in range(len(closes) - 1, -1, -1):
+                c = closes[i]
+                if c is not None and pd.notna(c) and float(c) > 0:
+                    bar_ts = int(timestamps[i]) if (i < len(timestamps) and timestamps[i] is not None) else None
+                    if live_price is None or (bar_ts is not None and (live_ts_epoch is None or bar_ts > live_ts_epoch)):
                         live_price = float(c)
-                        if i < len(timestamps) and timestamps[i] is not None:
-                            ts_int = int(timestamps[i])
-                            live_date = datetime.fromtimestamp(ts_int, tz=_safe_zoneinfo(tz_str)).date()
-                            updated_kst = datetime.fromtimestamp(ts_int, tz=ZoneInfo("Asia/Seoul")).strftime("%m/%d %H:%M")
-                        break
+                        if bar_ts is not None:
+                            live_ts_epoch = bar_ts
+                            live_date = datetime.fromtimestamp(bar_ts, tz=tz_obj).date()
+                            updated_kst = datetime.fromtimestamp(bar_ts, tz=ZoneInfo("Asia/Seoul")).strftime("%m/%d %H:%M")
+                    break
 
     # 2순위: yfinance 5분봉 백업
     if live_price is None or official_prev_close is None:
         try:
-            intra = yf.Ticker(ticker).history(period="5d", interval="5m")
+            intra = yf.Ticker(ticker).history(period="5d", interval="5m", prepost=False)
             if intra is not None and not intra.empty and 'Close' in intra.columns:
                 c5 = intra['Close'].dropna()
                 if len(c5) > 0:
+                    tz_obj = _safe_zoneinfo(tz_name)
                     if live_price is None:
                         live_price = float(c5.iloc[-1])
                         ts_epoch = int(c5.index[-1].timestamp())
-                        live_date = datetime.fromtimestamp(ts_epoch, tz=_safe_zoneinfo(tz_name)).date()
+                        live_date = datetime.fromtimestamp(ts_epoch, tz=tz_obj).date()
                         updated_kst = datetime.fromtimestamp(ts_epoch, tz=ZoneInfo("Asia/Seoul")).strftime("%m/%d %H:%M")
                     if official_prev_close is None:
-                        daily_last = c5.groupby(c5.index.date).last()
+                        c5_idx = c5.index.tz_convert(tz_obj) if getattr(c5.index, 'tz', None) is not None else c5.index
+                        daily_last = c5.groupby(c5_idx.date).last()
                         if len(daily_last) >= 2:
                             official_prev_close = float(daily_last.iloc[-2])
         except Exception as e:
@@ -213,7 +237,7 @@ def fetch_yfinance_data(tickers, use_intraday=False):
         '^GSPC': 'SPX', '^DJI': 'DJI', '^NDX': 'NDX', '^SOX': 'SOX', '^NBI': 'NBI',
         'DX-Y.NYB': 'DXY', '^TNX': 'US10Y', '^TYX': 'US30Y', '^VIX': 'VIX',
         'CL=F': 'USOIL', 'BZ=F': 'UKOIL', 'KRW=X': 'USDKRW', 'JPY=X': 'USDJPY',
-        '^N225': 'NI225', '^TWII': 'TWSE%3ATAIEX'
+        '^N225': 'NI225', '^TWII': 'TWSE%3ATAIEX', 'EWY': 'EWY'
     }
     for name, ticker in tickers.items():
         tv_ticker = tv_mapping.get(ticker, ticker)
@@ -235,13 +259,17 @@ def fetch_yfinance_data(tickers, use_intraday=False):
                                 close_vals.append(live_price)
                             elif live_date == last_hist_date:
                                 close_vals[-1] = live_price
+                            else:
+                                # 실시간 응답이 일봉보다 오래된 경우 덮어쓰지 않음
+                                live_price = None
+                                official_prev_close = None
                         else:
                             if official_prev_close and abs(close_vals[-1] - official_prev_close) < 1e-2:
                                 close_vals.append(live_price)
                             else:
                                 close_vals[-1] = live_price
 
-                        if updated_kst is None:
+                        if live_price is not None and updated_kst is None:
                             updated_kst = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%m/%d %H:%M")
 
                 close_series = pd.Series(close_vals, dtype=float)
@@ -953,7 +981,9 @@ HTML_TEMPLATE = """
         {{ render_metric('니케이 225', data.indices['니케이 225']) }}
         {{ render_metric('대만 가권', data.indices['대만 가권']) }}
         <!-- ASIA_END -->
+        <!-- EWY_START -->
         {{ render_metric('코스피 야간(EWY)', data.indices['코스피 야간선물']) }}
+        <!-- EWY_END -->
     </div>
     
     <div class="section-title">🌐 2. 매크로 및 시장 심리</div>
@@ -1181,16 +1211,21 @@ def update_asia_only(html_path="index.html"):
         {'니케이 225': '^N225', '대만 가권': '^TWII'},
         use_intraday=True
     )
+    ewy_data = fetch_yfinance_data(
+        {'코스피 야간선물': 'EWY'},
+        use_intraday=True
+    )
     copper_data = get_copper_krw_price(use_intraday=True)
 
     asia_ok = not (
         asia_data['니케이 225'].get('value') == "N/A"
         and asia_data['대만 가권'].get('value') == "N/A"
     )
+    ewy_ok = ewy_data['코스피 야간선물'].get('value') != "N/A"
     copper_ok = copper_data.get('value') != "N/A"
 
-    if not asia_ok and not copper_ok:
-        print("[경고] 아시아 지수 및 구리 조회에 실패하여 기존 index.html을 유지합니다.")
+    if not asia_ok and not ewy_ok and not copper_ok:
+        print("[경고] 아시아 지수, EWY 및 구리 조회에 실패하여 기존 index.html을 유지합니다.")
         return
 
     updated_html = html
@@ -1212,6 +1247,32 @@ def update_asia_only(html_path="index.html"):
             count=1,
             flags=re.DOTALL
         )
+
+    if ewy_ok:
+        ewy_template = macro_match.group(1) + """
+        <!-- EWY_START -->
+        {{ render_metric('코스피 야간(EWY)', ewy_data['코스피 야간선물']) }}
+        <!-- EWY_END -->"""
+
+        with app.app_context():
+            new_ewy_block = render_template_string(ewy_template, ewy_data=ewy_data).strip()
+
+        if "<!-- EWY_START -->" in updated_html and "<!-- EWY_END -->" in updated_html:
+            updated_html = re.sub(
+                r"<!-- EWY_START -->.*?<!-- EWY_END -->",
+                lambda _: new_ewy_block,
+                updated_html,
+                count=1,
+                flags=re.DOTALL
+            )
+        else:
+            updated_html = re.sub(
+                r'<a href="https://kr\.tradingview\.com/chart/\?symbol=EWY"[^>]*>.*?</a>',
+                lambda _: new_ewy_block,
+                updated_html,
+                count=1,
+                flags=re.DOTALL
+            )
 
     if copper_ok:
         copper_template = macro_match.group(1) + """
@@ -1246,6 +1307,7 @@ def update_asia_only(html_path="index.html"):
         f"[실시간 업데이트 완료] "
         f"니케이 225: {asia_data['니케이 225'].get('value')} ({asia_data['니케이 225'].get('diff'):+.2f}, {asia_data['니케이 225'].get('updated_kst')}) | "
         f"대만 가권: {asia_data['대만 가권'].get('value')} ({asia_data['대만 가권'].get('diff'):+.2f}, {asia_data['대만 가권'].get('updated_kst')}) | "
+        f"코스피 야간(EWY): {ewy_data['코스피 야간선물'].get('value')} ({ewy_data['코스피 야간선물'].get('diff'):+.2f}, {ewy_data['코스피 야간선물'].get('updated_kst')}) | "
         f"구리(파운드): {copper_data.get('value')}원 (${float(copper_data.get('usd_value') or 0):.2f}/lb, {int(copper_data.get('diff', 0)):+d}원, {copper_data.get('updated_kst')})"
     )
 
